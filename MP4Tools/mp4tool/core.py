@@ -103,7 +103,10 @@ def process_video(filepath, output_path, *,
                   speed=None, audio_mode="keep",
                   crf=18, preset="medium", audio_bitrate="192k"):
     """组合处理：分辨率 + 变速 + 音频保留/移除。
-    Combined processing: resize + speed change + keep/remove audio."""
+    Combined processing: resize + speed change + keep/remove audio.
+
+    解码与编码都在 CPU（libx264）上完成。
+    Decoding and encoding are both done on the CPU (libx264)."""
     info = get_video_info(filepath)
     if info:
         g = gcd(info["width"], info["height"]) or 1

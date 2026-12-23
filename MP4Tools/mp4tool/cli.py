@@ -69,6 +69,8 @@ def build_parser():
             "  python mp4tool.py audio mux silent.mp4 -a audio.mka -o final.mp4\n"
             "  python mp4tool.py info input.mp4\n"
             "  python mp4tool.py help audio extract\n"
+            "interpolate 在 ffmpeg 带 Vulkan 光流滤镜 fruc_vulkan 时用 GPU 补帧，解码与编码仍在 CPU；不可用时回退 CPU\n"
+            "interpolate uses the GPU for frame interpolation when ffmpeg has the Vulkan optical-flow filter fruc_vulkan (decoding and encoding stay on the CPU); otherwise it falls back to CPU\n"
         ),
         formatter_class=_RD,
     )
@@ -160,14 +162,22 @@ def build_parser():
 
     # ---------------- interpolate ----------------
     sp = sub.add_parser(
-        "interpolate", help="光流法补帧（minterpolate）/ frame interpolation with optical flow (minterpolate)",
+        "interpolate", help="光流法补帧（GPU fruc_vulkan / CPU minterpolate）/ frame interpolation with optical flow (GPU fruc_vulkan / CPU minterpolate)",
         description=("用运动补偿插值（光流法）把视频提升到指定帧率。\n"
                      "补帧不改变视频时长，音频默认原样复制。\n"
+                     "补帧（运动估计与中间帧合成）优先交给 GPU：ffmpeg 带 Vulkan 光流滤镜 "
+                     "fruc_vulkan 时在显卡上补帧，解码与编码仍在 CPU（libx264）；"
+                     "不可用或失败时自动回退 CPU minterpolate。\n"
                      "CPU 开销很大，短片段建议先用 --quality fast 试效果。\n"
                      "English: raise the frame rate with motion-compensated "
                      "interpolation. Duration is unchanged and audio is copied "
-                     "as-is by default. It is CPU-heavy, so try --quality fast "
-                     "on a short clip first."),
+                     "as-is by default. Frame interpolation (motion estimation "
+                     "and in-between frame synthesis) prefers the GPU: when "
+                     "ffmpeg has the Vulkan optical-flow filter fruc_vulkan it "
+                     "runs on the graphics card while decoding and encoding stay "
+                     "on the CPU (libx264); when unavailable or failing it "
+                     "falls back to CPU minterpolate automatically. The CPU path "
+                     "is heavy, so try --quality fast on a short clip first."),
         epilog=("示例 / examples:\n"
                 "  python mp4tool.py interpolate input.mp4 --fps 60\n"
                 "  python mp4tool.py interpolate input.mp4 --fps 60 --quality fast\n"
@@ -181,7 +191,9 @@ def build_parser():
                     help="输出路径（默认 <原名>_<fps>fps.mp4）/ output path (default: <stem>_<fps>fps.mp4)")
     sp.add_argument("--quality", choices=["fast", "balanced", "quality"],
                     default="balanced",
-                    help="补帧质量档位（默认 balanced）/ interpolation quality (default: balanced)")
+                    help="补帧质量档位（默认 balanced；quality 更慢，小色块更稳定）/ "
+                         "interpolation quality (default: balanced; quality is slower "
+                         "and steadier on small colour patches)")
     sp.add_argument("--no-audio", action="store_true", help="移除音轨 / drop the audio track")
     _add_quality_opts(sp)
     sp.set_defaults(func=cmd_interpolate)

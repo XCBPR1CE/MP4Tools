@@ -15,7 +15,7 @@ code and the same log lines.
 
 ## 1. Project layout
 
-```
+```text
 MP4Tools/
 ├── README_ZH.md               # Chinese documentation
 ├── README_EN.md               # English documentation (this file)
@@ -29,6 +29,7 @@ MP4Tools/
     ├── cli.py                 # argparse builder, dispatch, interactive entry
     ├── interact.py            # interactive menu and per-feature parameter wizards
     ├── validate.py            # input validation: syntax / bounds / dangerous operations
+    ├── gpu.py                 # Vulkan optical-flow interpolation (fruc_vulkan) probe and device selection, CPU fallback
     └── ops/
         ├── __init__.py        # re-exports the cmd_* functions
         ├── ops_webp.py        # webp subcommand
@@ -41,15 +42,15 @@ MP4Tools/
 ```
 
 > Note: the original tree in `README.md` listed the interpolation implementation as
-> `ops_interact.py`; the real file is `ops_interpolate.py`. This revision also adds `validate.py`
-> and the two documentation files.
+> `ops_interact.py`; the real file is `ops_interpolate.py`. This revision also adds `validate.py`,
+> `gpu.py` and the documentation files.
 
 Modules depend on each other in one direction only — there is no circular import:
 
-```
+```text
 mp4tool.py → cli.py → ops/* → core.py → utils.py → validate.py
-                ↓
-           interact.py（lazily imports cli.py inside functions only）
+                ↓              ↓
+           interact.py      gpu.py (Vulkan optical-flow interpolation probe)
 ```
 
 ---
@@ -59,8 +60,9 @@ mp4tool.py → cli.py → ops/* → core.py → utils.py → validate.py
 | Item | Requirement |
 | --- | --- |
 | Python | 3.8 or newer (no 3.9+ syntax is used) |
-| ffmpeg / ffprobe | Must be on `PATH`; not needed by the `webp` and `help` subcommands |
+| ffmpeg / ffprobe | Must be on `PATH`; **Version 9.1 is required**; not needed by the `webp` and `help` subcommands |
 | Optional deps | `pillow`, `imageio`, `numpy` — only the `webp` subcommand needs them |
+| GPU (optional) | NVIDIA GPU + driver (with Vulkan optical flow `VK_NV_optical_flow`, and **recommended version > 595.97**) |
 
 Install the optional dependencies:
 
@@ -70,10 +72,47 @@ pip install pillow imageio numpy
 
 When a dependency is missing the `webp` subcommand prints a clear hint instead of a traceback:
 
-```
+```text
 缺少依赖: No module named 'imageio'
 请安装: pip install pillow imageio numpy
 ```
+
+### GPU interpolation (NVIDIA Vulkan optical flow, automatic CPU fallback)
+
+`interpolate` puts **interpolation** (motion estimation and in-between frame synthesis) on the
+GPU while decoding and encoding stay on the CPU:
+
+| Step | Where | How |
+| --- | --- | --- |
+| Decode | CPU | ffmpeg default software decoding |
+| Interpolate | GPU | Vulkan optical-flow filter `fruc_vulkan` (`hwupload → fruc_vulkan → hwdownload`) |
+| Encode | CPU | `libx264` with the same `--crf` / `--preset` as the CPU path |
+
+Probing: `ffmpeg -hide_banner -filters` must list `fruc_vulkan`; then a tiny real
+`hwupload → fruc_vulkan → hwdownload` chain is run on each Vulkan device (indices 0–3), skipping
+devices whose driver lacks the required `VK_NV_optical_flow` / `VK_KHR_maintenance9` extensions.
+Once a device index does not exist (`No such device`), probing stops immediately instead of trying
+higher indices. The probe chain uses `perf=fast` with `grid=auto` (no hardcoded grid size: NVIDIA's
+optical-flow engine only supports 1/2/4 grids, so asking for 8 is rejected and would falsely fail the
+probe). The result is cached once per process.
+
+- With a usable device the command gets `-init_hw_device vulkan=vk:N -filter_hw_device vk` and
+  prints `补帧设备 / interpolation device: GPU 补帧 / GPU interpolation (fruc_vulkan)` on success.
+- When the filter is missing, the driver lacks support or the run fails, the tool first prints the
+  reason (`本机 ffmpeg 没有 fruc_vulkan 滤镜` / `Vulkan 光流补帧探测失败`) and then each real probe
+  error (`原因 / reason: ...`); when the error mentions `VK_KHR_maintenance9` it also prints a
+  `提示 / hint:` telling you the NVIDIA driver is outdated. On a failed run it prints
+  `GPU 补帧失败，自动回退 CPU` and re-runs the pure-CPU `minterpolate` path — functionality never
+  degrades.
+
+> Note: `fruc_vulkan` is the Vulkan optical-flow interpolation filter available from FFmpeg 9.1 on
+> and needs a GPU and driver with NVIDIA optical flow support (RTX 30/40/50 and newer, with a
+> driver exposing `VK_NV_optical_flow` and `VK_KHR_maintenance9`). Check
+> `ffmpeg -hide_banner -filters | findstr /i fruc` (Windows) or `| grep fruc`; without it,
+> interpolation falls back to the CPU.
+> `resize` / `speed` only resize and change speed, so decoding and encoding stay on the CPU
+> (`libx264`); the `webp` subcommand uses Pillow / imageio's `libx264` and is not GPU-accelerated
+> either.
 
 ---
 
@@ -178,8 +217,31 @@ python mp4tool.py interpolate input.mp4 --fps 120 --quality quality
 | `--quality` | `fast` / `balanced` (default) / `quality` | Only these three values |
 | `--no-audio` | Drop the audio track | — |
 
-Interpolation does not change the duration; the audio stream is copied as is. It is CPU intensive —
-try a short clip with `--quality fast` first.
+Interpolation does not change the duration; the audio stream is copied as is. The GPU
+(`fruc_vulkan`) is tried first, decoding and encoding stay on the CPU, and the pure-CPU
+`minterpolate` path is used automatically when the GPU is unavailable. CPU motion estimation is
+expensive — try a short clip with `--quality fast` first.
+
+Filter parameters per tier ([ops_interpolate.py](mp4tool/ops/ops_interpolate.py)):
+
+| Tier | Parameters | Notes |
+| --- | --- | --- |
+| `fast` | `me=epzs:vsbmc=0:search_param=16` | fastest, good for previews |
+| `balanced` (default) | `me=epzs:vsbmc=1:search_param=32` | balanced speed and quality |
+| `quality` | `me=epzs:mb_size=8:vsbmc=0:search_param=32` | slower, steadier on small colour patches and cleaner edges |
+
+> What changed in `quality`: it used to be `me=umh:vsbmc=1`. UMH has no temporal motion-vector
+> prediction, so a flat small colour patch can land in a different local minimum for every frame
+> pair and visibly "twitch" from frame to frame; `vsbmc` also changes the block partition per
+> frame, making edge pixels jump between neighbours. The tier now uses EPZS (temporal prediction
+> from collocated blocks of the previous frames, hence more coherent motion), fixed 8×8 blocks
+> (`mb_size=8`, so small patches get their own vector) and variable-size blocks off (`vsbmc=0`,
+> stable block boundaries).
+>
+> On the GPU path (`fruc_vulkan`) the same tiers map to the filter's `perf` / `grid`:
+> `fast → perf=fast,grid=4`; `balanced → perf=medium,grid=4`; `quality → perf=slow,grid=auto`
+> (auto = the finest grid the device supports). `grid=8` is not supported by NVIDIA's optical-flow
+> engine (supported mask `0x7`, i.e. grids 1/2/4), which is why `fast` uses 4.
 
 ### 4.5 `audio` — audio-track operations
 
@@ -225,7 +287,7 @@ python mp4tool.py help audio extract
 
 Run `python mp4tool.py` with no arguments:
 
-```
+```text
 ============================================================
   mp4tool - 通用 MP4 处理工具 / general-purpose MP4 toolkit
 ============================================================
@@ -249,11 +311,11 @@ interactive and command-line modes share exactly the same rules.
 
 When a wizard asks for a path:
 
-* you can drag a file from Explorer into the terminal — surrounding quotes and the `& ` prefix that
+- you can drag a file from Explorer into the terminal — surrounding quotes and the `& ` prefix that
   Windows adds to "Copy as path" are stripped automatically;
-* Enter accepts the default value (output path, frame rate, duration, …); for a path question Enter
+- Enter accepts the default value (output path, frame rate, duration, …); for a path question Enter
   cancels the current wizard;
-* `Ctrl+C` / `Ctrl+D` while a wizard runs only cancels that round, it does not quit; from the main
+- `Ctrl+C` / `Ctrl+D` while a wizard runs only cancels that round, it does not quit; from the main
   menu, `0` / `q` / `quit` / `exit` quits.
 
 ---
@@ -295,7 +357,7 @@ numeric are rejected.
 
 An odd resolution side is floored to even with a note (`yuv420p` requires even sides):
 
-```
+```text
 提示 / note: 奇数边长已向下取偶 / odd sides floored to even → 1920x1080
 ```
 
@@ -370,8 +432,11 @@ first.
 Make sure the packages are installed for the interpreter you run: `python -m pip install pillow imageio numpy`.
 
 **Q: Interpolation is extremely slow.**
-`minterpolate` performs pure-CPU motion estimation between frames; 1080p at 60 fps and above takes a
-long time. Validate the result on a short clip with `--quality fast` first.
+Interpolation itself (motion estimation and in-between frame synthesis) prefers the GPU's
+`fruc_vulkan` optical-flow filter. Only when the local ffmpeg lacks that filter or the driver
+lacks support does it fall back to CPU `minterpolate`, whose motion estimation is very slow at
+1080p 60 fps and above. Validate the result on a short clip with `--quality fast` first, and check
+`ffmpeg -hide_banner -filters` for `fruc_vulkan`.
 
 **Q: `resize` directory mode processed nothing.**
 Only files this tool named itself (`xxx_1280x720.mp4`) are deliberately skipped; add `-r` to recurse,

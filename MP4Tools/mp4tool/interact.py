@@ -296,7 +296,7 @@ def _wiz_interpolate():
         return None
     fps = _ask_fps("目标帧率（如 60 / 120 / 60000/1001）/ target frame rate", 60.0)
     argv = ["interpolate", path, "--fps", f"{fps:g}"]
-    quality = _ask_choice("质量档位 (fast=快 / balanced=默认 / quality=慢但更干净) / quality",
+    quality = _ask_choice("质量档位 (fast=快 / balanced=默认 / quality=慢但小色块更稳；补帧优先 GPU，不可用回退 CPU) / quality (GPU first, CPU fallback)",
                           ["fast", "balanced", "quality"])
     if quality != "balanced":
         argv += ["--quality", quality]

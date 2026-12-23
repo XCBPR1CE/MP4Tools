@@ -11,7 +11,7 @@ MP4Tools 是一个基于 ffmpeg / ffprobe 的视频处理小工具，提供**命
 
 ## 1. 目录结构
 
-```
+```text
 MP4Tools/
 ├── README_ZH.md               # 中文说明文档（本文件）
 ├── README_EN.md               # English documentation
@@ -25,6 +25,7 @@ MP4Tools/
     ├── cli.py                 # argparse 构建、分发、交互入口
     ├── interact.py            # 交互式菜单与各功能参数向导
     ├── validate.py            # 输入校验：语法 / 越界 / 危险操作
+    ├── gpu.py                 # Vulkan 光流补帧（fruc_vulkan）探测与设备选择，不可用时回退 CPU
     └── ops/
         ├── __init__.py        # 统一导出 cmd_* 函数
         ├── ops_webp.py        # webp 子命令
@@ -38,10 +39,10 @@ MP4Tools/
 
 模块之间是单向依赖，不存在循环导入：
 
-```
+```text
 mp4tool.py → cli.py → ops/* → core.py → utils.py → validate.py
-                ↓
-           interact.py（仅在函数内部延迟导入 cli.py）
+                ↓              ↓
+           interact.py      gpu.py（Vulkan 光流补帧探测）
 ```
 
 ---
@@ -51,8 +52,9 @@ mp4tool.py → cli.py → ops/* → core.py → utils.py → validate.py
 | 项目 | 要求 |
 | --- | --- |
 | Python | 3.8 及以上（未使用 3.9+ 语法） |
-| ffmpeg / ffprobe | 需要加入 `PATH`；`webp` 与 `help` 子命令不需要 |
+| ffmpeg / ffprobe | **版本需9.1**，需要加入 `PATH`；`webp` 与 `help` 子命令不需要 |
 | 可选依赖 | `pillow`、`imageio`、`numpy` —— 仅 `webp` 子命令需要 |
+| GPU | NVIDIA 显卡 + 驱动（支持 Vulkan 光流 `VK_NV_optical_flow`，**推荐版本>595.97**） |
 
 安装可选依赖：
 
@@ -62,10 +64,41 @@ pip install pillow imageio numpy
 
 缺失依赖时 `webp` 子命令会给出明确提示，而不是抛栈：
 
-```
+```text
 缺少依赖: No module named 'imageio'
 请安装: pip install pillow imageio numpy
 ```
+
+### GPU 补帧（NVIDIA Vulkan 光流，自动回退 CPU）
+
+`interpolate` 会把**补帧**（运动估计与中间帧合成）交给 GPU，解码与编码留在 CPU：
+
+| 环节 | 位置 | 方式 |
+| --- | --- | --- |
+| 解码 | CPU | ffmpeg 默认软件解码 |
+| 补帧 | GPU | Vulkan 光流滤镜 `fruc_vulkan`（`hwupload → fruc_vulkan → hwdownload`） |
+| 编码 | CPU | `libx264`，`--crf` / `--preset` 与纯 CPU 方案一致 |
+
+探测方式：`ffmpeg -hide_banner -filters` 必须列出 `fruc_vulkan`；随后会在 Vulkan 设备
+（序号 0~3）上逐个实跑一次极小的 `hwupload → fruc_vulkan → hwdownload` 链路，驱动不支持
+`VK_NV_optical_flow` / `VK_KHR_maintenance9` 等所需扩展的设备会被跳过。某个序号不存在
+（`No such device`）时立即停止继续探测，不再尝试更高序号。探测链用 `perf=fast` 与 `grid=auto`
+（不写死网格尺寸：NVIDIA 光流引擎只支持 1/2/4 网格，写死 8 会被拒绝并误判失败）。探测结果在进程内
+缓存，每个进程只探测一次。
+
+- 有可用设备：命令加 `-init_hw_device vulkan=vk:N -filter_hw_device vk`，成功后打印
+  `补帧设备 / interpolation device: GPU 补帧 / GPU interpolation (fruc_vulkan)`。
+- 滤镜缺失、驱动不支持或运行失败：先打印原因（`本机 ffmpeg 没有 fruc_vulkan 滤镜` /
+  `Vulkan 光流补帧探测失败`），并逐条打印探测命令的真实报错（`原因 / reason: ...`）；
+  若报错含 `VK_KHR_maintenance9`，再打印一条 `提示 / hint:` 说明驱动过旧需更新。运行失败时打印
+  `GPU 补帧失败，自动回退 CPU`，然后重跑纯 CPU 的 `minterpolate` 方案，功能不退化。
+
+> 说明：`fruc_vulkan` 是 FFmpeg 9.1 起提供的 Vulkan 光流补帧滤镜，需要支持 NVIDIA 光流的
+> 显卡与驱动（RTX 30/40/50 等，且驱动需暴露 `VK_NV_optical_flow` 与 `VK_KHR_maintenance9`）。
+> 可用 `ffmpeg -hide_banner -filters | findstr /i fruc`（Windows）或
+> `| grep fruc` 确认本机 ffmpeg 是否带这个滤镜；没有时补帧只能走 CPU。
+> `resize` / `speed` 只做缩放与变速，解码与编码都在 CPU（`libx264`）；`webp` 子命令走
+> Pillow / imageio 的 `libx264`，同样不涉及 GPU。
 
 ---
 
@@ -165,7 +198,27 @@ python mp4tool.py interpolate input.mp4 --fps 120 --quality quality
 | `--quality` | `fast` / `balanced`（默认）/ `quality` | 只能是这三档 |
 | `--no-audio` | 丢弃音轨 | — |
 
-补帧不改变时长，音频默认原样复制。CPU 开销很大，建议先用短片段 + `--quality fast` 试效果。
+补帧不改变时长，音频默认原样复制。补帧优先交给 GPU（`fruc_vulkan`），解码与编码在 CPU；
+GPU 不可用时自动回退纯 CPU 的 `minterpolate`。CPU 运动估计开销很大，建议先用短片段 +
+`--quality fast` 试效果。
+
+质量档位对应的滤镜参数（[ops_interpolate.py](mp4tool/ops/ops_interpolate.py)）：
+
+| 档位 | 参数 | 说明 |
+| --- | --- | --- |
+| `fast` | `me=epzs:vsbmc=0:search_param=16` | 最快，适合预览 |
+| `balanced`（默认） | `me=epzs:vsbmc=1:search_param=32` | 速度与质量均衡 |
+| `quality` | `me=epzs:mb_size=8:vsbmc=0:search_param=32` | 慢，但小色块更稳定、边缘更干净 |
+
+> 关于 `quality` 档的修复：原先用 `me=umh:vsbmc=1`，UMH 没有时域运动矢量预测，
+> 平坦的小色块在相邻帧对里可能各自落到不同的局部最优，看起来逐帧“抽搐”；`vsbmc`
+> 又会逐帧改变块划分，让边界像素来回跳动。现在改用 EPZS（用前两帧同位块做时域预测，
+> 运动矢量更连续）+ 固定 8×8 块（`mb_size=8`，小色块分到自己的运动矢量）+
+> 关闭可变块划分（`vsbmc=0`，块边界稳定）。
+>
+> GPU 路径（`fruc_vulkan`）下同一档位映射为滤镜的 `perf` / `grid`：`fast → perf=fast,grid=4`；
+> `balanced → perf=medium,grid=4`；`quality → perf=slow,grid=auto`（auto = 设备支持的最细网格）。
+> `grid=8` 不被 NVIDIA 光流引擎支持（支持掩码 `0x7`，即 1/2/4 网格），所以 `fast` 用 4。
 
 ### 4.5 `audio` —— 音轨操作
 
@@ -210,7 +263,7 @@ python mp4tool.py help audio extract
 
 不带任何参数运行 `python mp4tool.py` 即进入：
 
-```
+```text
 ============================================================
   mp4tool - 通用 MP4 处理工具 / general-purpose MP4 toolkit
 ============================================================
@@ -233,9 +286,9 @@ python mp4tool.py help audio extract
 
 交互模式下输入路径时：
 
-* 可以直接把文件从资源管理器拖进终端，首尾引号与 Windows「复制为路径」带来的 `& ` 前缀会被自动去掉；
-* 回车 = 使用默认值（输出路径、帧率、时长等），路径类问题回车 = 取消当前向导；
-* `Ctrl+C` / `Ctrl+D` 中断向导只取消当前这一轮，不会退出程序；在主菜单按 `0` / `q` / `quit` / `exit` 退出。
+- 可以直接把文件从资源管理器拖进终端，首尾引号与 Windows「复制为路径」带来的 `& ` 前缀会被自动去掉；
+- 回车 = 使用默认值（输出路径、帧率、时长等），路径类问题回车 = 取消当前向导；
+- `Ctrl+C` / `Ctrl+D` 中断向导只取消当前这一轮，不会退出程序；在主菜单按 `0` / `q` / `quit` / `exit` 退出。
 
 ---
 
@@ -275,7 +328,7 @@ python mp4tool.py help audio extract
 
 分辨率输入奇数时会自动向下取偶并提示（`yuv420p` 要求偶数边长）：
 
-```
+```text
 提示 / note: 奇数边长已向下取偶 / odd sides floored to even → 1920x1080
 ```
 
@@ -344,7 +397,10 @@ python mp4tool.py help audio extract
 确认安装到了当前解释器：`python -m pip install pillow imageio numpy`。
 
 **Q：补帧特别慢？**
-`minterpolate` 是纯 CPU 的帧间运动估计，1080p 60fps 以上会非常吃时间。先用 `--quality fast` 和短片段验证效果。
+补帧本身（运动估计与中间帧合成）会优先交给 GPU 的 `fruc_vulkan` 光流滤镜；只有本机 ffmpeg
+不带该滤镜或驱动不支持时才回退纯 CPU 的 `minterpolate`，而 CPU 运动估计在 1080p 60fps 以上
+非常吃时间。先用 `--quality fast` 和短片段验证效果，并用 `ffmpeg -hide_banner -filters`
+确认是否列出了 `fruc_vulkan`。
 
 **Q：`resize` 目录模式什么都没处理？**
 目录里只有本工具命名的产物（`xxx_1280x720.mp4`）会被刻意跳过；用 `-r` 递归，或换一个 `--filter`。
