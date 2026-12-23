@@ -54,7 +54,8 @@ mp4tool.py → cli.py → ops/* → core.py → utils.py → validate.py
 | Python | 3.8 及以上（未使用 3.9+ 语法） |
 | ffmpeg / ffprobe | **版本需9.1**，需要加入 `PATH`；`webp` 与 `help` 子命令不需要 |
 | 可选依赖 | `pillow`、`imageio`、`numpy` —— 仅 `webp` 子命令需要 |
-| GPU | NVIDIA 显卡 + 驱动（支持 Vulkan 光流 `VK_NV_optical_flow`，**推荐版本>595.97**） |
+| GPU | NVIDIA 显卡 + 驱动（支持 Vulkan 光流 `VK_NV_optical_flow`） |
+| 驱动 | 应支持扩展**VK_KHR_maintenance9** |
 
 安装可选依赖：
 

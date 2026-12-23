@@ -62,7 +62,8 @@ mp4tool.py → cli.py → ops/* → core.py → utils.py → validate.py
 | Python | 3.8 or newer (no 3.9+ syntax is used) |
 | ffmpeg / ffprobe | Must be on `PATH`; **Version 9.1 is required**; not needed by the `webp` and `help` subcommands |
 | Optional deps | `pillow`, `imageio`, `numpy` — only the `webp` subcommand needs them |
-| GPU (optional) | NVIDIA GPU + driver (with Vulkan optical flow `VK_NV_optical_flow`, and **recommended version > 595.97**) |
+| GPU (optional) | NVIDIA GPU + driver (with Vulkan optical flow `VK_NV_optical_flow`) |
+| Drive | Support for **VK_KHR_maintenance9** extendtions should be provided |
 
 Install the optional dependencies:
 
